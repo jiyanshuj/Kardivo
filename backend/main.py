@@ -6,6 +6,8 @@ rendered cards live in memory only and vanish when the request ends.
 import io
 import os
 import re
+import time
+from collections import defaultdict
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
@@ -13,29 +15,46 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from PIL import Image
 
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 from id_card import W, render_card, to_pdf, to_png
 
 MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_UNIV = "Shri Vaishnav Vidyapeeth Vishwavidyalaya"
 DEFAULT_ADDR = "Ujjain Road, Indore - 453111"
 BLOOD = {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"}
+ALLOWED_FORMATS = {"png", "pdf"}
 
 app = FastAPI(title="University ID Card Generator", docs_url=None, redoc_url=None)
 
 allowed_origins = [
     origin.strip()
-    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,https://kardivo-zeta.vercel.app",
+    ).split(",")
     if origin.strip()
 ]
 if not allowed_origins:
-    allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173", "https://kardivo-zeta.vercel.app"]
+
+
+def _parse_positive_int(value: Optional[str], default: int) -> int:
+    try:
+        parsed = int(value) if value is not None else default
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+RATE_LIMIT_RPM = _parse_positive_int(os.getenv("RATE_LIMIT_RPM"), 60)
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https://.*\.vercel\.app$",
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Authorization"],
     expose_headers=["X-Warnings"],
 )
 
@@ -56,10 +75,37 @@ async def api_error(_, exc):
     return JSONResponse(status_code=422, content={"field": field, "message": exc.errors[field], "errors": exc.errors})
 
 
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    print(f"Unhandled error on {request.url.path}: {type(exc).__name__}")
+    return JSONResponse(status_code=500, content={"field": "server", "message": "Internal server error"})
+
+
 @app.middleware("http")
 async def limit_body(request: Request, call_next):
-    if int(request.headers.get("content-length") or 0) > 3 * MAX_BYTES + 100_000:
-        return JSONResponse(status_code=413, content={"field": "photo", "message": "Upload too large (max 5 MB per image)"})
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            content_len = int(raw_len)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"field": "request", "message": "Invalid Content-Length header"})
+        if content_len > 3 * MAX_BYTES + 100_000:
+            return JSONResponse(status_code=413, content={"field": "photo", "message": "Upload too large (max 5 MB per image)"})
+
+    if request.url.path != "/" and request.method != "OPTIONS":
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        if len(_rate_buckets) > 1000:
+            stale = [ip for ip, ts in _rate_buckets.items() if not ts or (now - ts[-1]) >= 60.0]
+            for ip in stale:
+                _rate_buckets.pop(ip, None)
+        bucket = [ts for ts in _rate_buckets[client_ip] if now - ts < 60.0]
+        if len(bucket) >= RATE_LIMIT_RPM:
+            _rate_buckets[client_ip] = bucket
+            return JSONResponse(status_code=429, content={"field": "rate_limit", "message": "Rate limit exceeded"})
+        bucket.append(now)
+        _rate_buckets[client_ip] = bucket
+
     return await call_next(request)
 
 
@@ -130,7 +176,12 @@ def read_image(up: Optional[UploadFile], field, required):
     try:
         im = Image.open(io.BytesIO(data))
         fmt = im.format
+        width, height = im.size
+        if width * height > 25_000_000:
+            raise ApiError({field: "Image dimensions exceed allowed maximum"})
         im.verify()
+    except ApiError:
+        raise
     except Exception:
         raise ApiError({field: "Not a valid image file"})
     if fmt not in ("JPEG", "PNG"):
@@ -177,8 +228,11 @@ def preview(f: dict = Depends(form_fields), photo: Optional[UploadFile] = File(N
 def generate(f: dict = Depends(form_fields), photo: Optional[UploadFile] = File(None),
              signature: Optional[UploadFile] = File(None), logo: Optional[UploadFile] = File(None)):
     """Strict validation, then the print-quality card as PNG (300 DPI) or PDF (54 x 86 mm)."""
+    fmt = (f.get("fmt") or "png").strip().lower()
+    if fmt not in ALLOWED_FORMATS:
+        raise ApiError({"fmt": "Output format must be png or pdf"})
     card, warnings = build(f, photo, signature, logo, strict=True)
-    if f["fmt"] == "pdf":
+    if fmt == "pdf":
         body, mime, fname = to_pdf(card), "application/pdf", "id-card.pdf"
     else:
         body, mime, fname = to_png(card), "image/png", "id-card.png"
