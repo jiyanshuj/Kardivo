@@ -6,6 +6,8 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 try:  # face detection is optional: the card still renders if OpenCV is broken/missing
     import cv2
     if not hasattr(cv2, "CascadeClassifier"):

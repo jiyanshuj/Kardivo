@@ -391,6 +391,7 @@ export default function Hero() {
   function printCard() {
     const w = window.open("", "_blank");
     if (!w) return notify("Allow pop-ups to print");
+    w.opener = null;
     w.document.write(
       `<html><head><title>ID Card</title><style>@page{size:54mm 86mm;margin:0}html,body{margin:0}` +
       `img{width:54mm;height:86mm;display:block}</style></head><body><img src="${result}"></body></html>`
